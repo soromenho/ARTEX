@@ -1,5 +1,5 @@
 // Package report renders a deliverable Markdown report from the exploration
-// graph: confirmed findings (with severity/evidence) (docs §15 P5).
+// graph: assessment facts, confirmed findings and coverage (docs §15 P5).
 package report
 
 import (
@@ -18,6 +18,7 @@ type Input struct {
 	Goal        string
 	GeneratedAt time.Time
 	AssetCounts map[string]int
+	Facts       []*db.Node
 	Findings    []*db.Node
 	Coverage    *db.CoverageLedger // nil when the task's coverage feature is off
 
@@ -46,6 +47,106 @@ type findingView struct {
 	PoC       string
 	Status    string  // triage label mirrored onto the node ("" when never triaged)
 	Q         Quality // proof-strength fields grafted from the standalone row
+}
+
+type factView struct {
+	ID               int64
+	Outcome          string
+	Summary          string
+	Detail           string
+	Evidence         string
+	Confidence       string
+	Source           string
+	TestDimension    string
+	Checkpoint       string
+	RevisitCondition string
+}
+
+func parseFact(n *db.Node) factView {
+	var p struct {
+		Outcome          string `json:"outcome"`
+		Summary          string `json:"summary"`
+		Detail           string `json:"detail"`
+		Evidence         string `json:"evidence"`
+		Confidence       string `json:"confidence"`
+		Source           string `json:"source"`
+		TestDimension    string `json:"test_dimension"`
+		Checkpoint       string `json:"checkpoint"`
+		RevisitCondition string `json:"revisit_condition"`
+	}
+	_ = json.Unmarshal(n.Payload, &p)
+	return factView{
+		ID: n.ID, Outcome: strings.ToLower(strings.TrimSpace(p.Outcome)),
+		Summary: strings.TrimSpace(p.Summary), Detail: strings.TrimSpace(p.Detail),
+		Evidence: strings.TrimSpace(p.Evidence), Confidence: strings.TrimSpace(p.Confidence),
+		Source: strings.TrimSpace(p.Source), TestDimension: strings.TrimSpace(p.TestDimension),
+		Checkpoint: strings.TrimSpace(p.Checkpoint), RevisitCondition: strings.TrimSpace(p.RevisitCondition),
+	}
+}
+
+func reportFacts(nodes []*db.Node) (observed, negative, unresolved []factView) {
+	for _, n := range nodes {
+		if n == nil || n.State == "origin" {
+			continue
+		}
+		f := parseFact(n)
+		if f.Summary == "" && f.Detail == "" && f.Evidence == "" && f.Checkpoint == "" {
+			continue
+		}
+		switch f.Outcome {
+		case "negative":
+			negative = append(negative, f)
+		case "blocked", "incomplete":
+			unresolved = append(unresolved, f)
+		default:
+			observed = append(observed, f)
+		}
+	}
+	byID := func(items []factView) {
+		sort.SliceStable(items, func(i, j int) bool { return items[i].ID < items[j].ID })
+	}
+	byID(observed)
+	byID(negative)
+	byID(unresolved)
+	return observed, negative, unresolved
+}
+
+func renderFactSection(b *strings.Builder, title string, facts []factView) {
+	if len(facts) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "## %s\n\n", title)
+	for _, f := range facts {
+		label := nz(f.Outcome, "recorded")
+		fmt.Fprintf(b, "### Fact #%d — %s\n\n", f.ID, label)
+		if f.Summary != "" {
+			fmt.Fprintf(b, "%s\n\n", f.Summary)
+		}
+		if f.Confidence != "" {
+			fmt.Fprintf(b, "- **Confidence**: %s\n", f.Confidence)
+		}
+		if f.Source != "" {
+			fmt.Fprintf(b, "- **Source**: %s\n", f.Source)
+		}
+		if f.TestDimension != "" {
+			fmt.Fprintf(b, "- **Test dimension**: %s\n", f.TestDimension)
+		}
+		if f.Confidence != "" || f.Source != "" || f.TestDimension != "" {
+			b.WriteString("\n")
+		}
+		if f.Evidence != "" {
+			fmt.Fprintf(b, "**Evidence:**\n\n%s\n", fencedBlock(f.Evidence))
+		}
+		if f.Detail != "" {
+			fmt.Fprintf(b, "**Details:**\n\n%s\n\n", f.Detail)
+		}
+		if f.Checkpoint != "" {
+			fmt.Fprintf(b, "**Checkpoint / remaining work:**\n\n%s\n\n", f.Checkpoint)
+		}
+		if f.RevisitCondition != "" {
+			fmt.Fprintf(b, "**Revisit condition:**\n\n%s\n\n", f.RevisitCondition)
+		}
+	}
 }
 
 func parseFinding(n *db.Node) findingView {
@@ -82,6 +183,8 @@ func Markdown(in Input) string {
 	fmt.Fprintf(&b, "- **Task goal**: %s\n", nz(in.Goal, "(unspecified)"))
 	fmt.Fprintf(&b, "- **Generated at**: %s\n\n", in.GeneratedAt.Format("2006-01-02 15:04:05"))
 
+	observedFacts, negativeFacts, unresolvedFacts := reportFacts(in.Facts)
+
 	// A finding triaged as false positive, duplicate or ignored is not a
 	// vulnerability of this task (the same rule as findings_total and goal
 	// proof), so the deliverable neither counts nor lists it.
@@ -106,6 +209,10 @@ func Markdown(in Input) string {
 	// summary
 	fmt.Fprintf(&b, "## Summary\n\n")
 	fmt.Fprintf(&b, "- Confirmed findings: **%d**\n", len(fs))
+	fmt.Fprintf(&b, "- Recorded assessment facts: **%d**\n", len(observedFacts)+len(negativeFacts)+len(unresolvedFacts))
+	if len(unresolvedFacts) > 0 {
+		fmt.Fprintf(&b, "- Inconclusive or blocked facts: **%d**\n", len(unresolvedFacts))
+	}
 	if excluded > 0 {
 		fmt.Fprintf(&b, "- Left out after triage (false positive, duplicate or ignored): %d\n", excluded)
 	}
@@ -144,8 +251,15 @@ func Markdown(in Input) string {
 		}
 	}
 
+	renderFactSection(&b, "Observed facts and test results", observedFacts)
+	renderFactSection(&b, "Validated non-findings", negativeFacts)
+	renderFactSection(&b, "Inconclusive checks and follow-up", unresolvedFacts)
+
 	if c := in.Coverage; c != nil {
 		fmt.Fprintf(&b, "## Coverage gaps\n\n")
+		if len(unresolvedFacts) > 0 {
+			fmt.Fprintf(&b, "- **Assessment caveat**: %d recorded fact(s) remain inconclusive or blocked; coverage must not be interpreted as clean or complete until they are resolved.\n", len(unresolvedFacts))
+		}
 		if c.Completeness != nil {
 			fmt.Fprintf(&b, "- **Completeness**: %s. %s\n", c.Completeness.State, c.Completeness.Caveat)
 		}

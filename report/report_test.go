@@ -62,6 +62,52 @@ func reportNode(id int64, severity, name string) *db.Node {
 	return &db.Node{ID: id, Kind: db.KindFinding, Payload: []byte(payload)}
 }
 
+func reportFactNode(id int64, state, outcome, summary, detail string) *db.Node {
+	payload := fmt.Sprintf(`{"outcome":%q,"summary":%q,"detail":%q,"evidence":"response line","confidence":"observed","source":"tool_output","test_dimension":"smb_signing","checkpoint":"continue with another dialect","revisit_condition":"proxy path restored"}`, outcome, summary, detail)
+	return &db.Node{ID: id, Kind: db.KindFact, State: state, Payload: []byte(payload)}
+}
+
+func TestMarkdownIncludesAssessmentFactsAndHonestUnresolvedStatus(t *testing.T) {
+	md := Markdown(Input{
+		Title: "fact report",
+		Facts: []*db.Node{
+			reportFactNode(1, "origin", "verified", "task root must stay hidden", "root"),
+			reportFactNode(2, "confirmed", "verified", "SMB 3.0.2 negotiated", "Signing was required."),
+			reportFactNode(3, "confirmed", "negative", "Anonymous access was denied", "No share content was returned."),
+			reportFactNode(4, "confirmed", "incomplete", "SMB 3.1.1 ended in EOF", "The result is inconclusive."),
+			reportFactNode(5, "confirmed", "blocked", "LDAP follow-up was blocked", "The proxy closed the connection."),
+		},
+		Coverage: &db.CoverageLedger{Completeness: &db.CoverageCompleteness{
+			Complete: true, State: "complete", Caveat: "Run ended normally.",
+		}},
+	})
+
+	for _, want := range []string{
+		"Recorded assessment facts: **4**",
+		"Inconclusive or blocked facts: **2**",
+		"## Observed facts and test results",
+		"### Fact #2 — verified",
+		"SMB 3.0.2 negotiated",
+		"## Validated non-findings",
+		"### Fact #3 — negative",
+		"## Inconclusive checks and follow-up",
+		"### Fact #4 — incomplete",
+		"### Fact #5 — blocked",
+		"**Evidence:**",
+		"**Details:**",
+		"**Checkpoint / remaining work:**",
+		"**Revisit condition:**",
+		"coverage must not be interpreted as clean or complete",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("missing %q in\n%s", want, md)
+		}
+	}
+	if strings.Contains(md, "task root must stay hidden") {
+		t.Errorf("origin fact leaked into the deliverable:\n%s", md)
+	}
+}
+
 // A finding with a populated standalone row must show its whole defensibility
 // footprint: record id, poe level, verification state, bound evidence count, the
 // two attestations, and the reporter-written body.
