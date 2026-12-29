@@ -5222,10 +5222,16 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "no active task")
 		return
 	}
-	findings, err := t.Store.ListAllByKind(db.KindFinding, 1000) // pure vulnerabilities (facts are a separate KindFact and never enter the report)
+	findings, err := t.Store.ListAllByKind(db.KindFinding, 1000)
 	if err != nil {
 		log.Printf("[report] task=%s findings: %v", t.ID, err)
 		writeErr(w, 500, "report unavailable: could not load findings, retry")
+		return
+	}
+	facts, err := t.Store.ListAllByKind(db.KindFact, 1000)
+	if err != nil {
+		log.Printf("[report] task=%s facts: %v", t.ID, err)
+		writeErr(w, 500, "report unavailable: could not load assessment facts, retry")
 		return
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
@@ -5256,7 +5262,7 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	}
 	md := report.Markdown(report.Input{
 		Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
-		AssetCounts: counts, Findings: findings, Coverage: ledger,
+		AssetCounts: counts, Facts: facts, Findings: findings, Coverage: ledger,
 		Quality: quality,
 	})
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")

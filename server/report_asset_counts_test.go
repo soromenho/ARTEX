@@ -75,6 +75,61 @@ func TestReportCountsOnlyTheTaskAssets(t *testing.T) {
 	}
 }
 
+func TestReportIncludesAssessmentFacts(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		db.SkipPGUnavailable(t, err)
+	}
+	defer m.Close()
+	task, err := m.CreateTask("report facts", "preserve observations and limitations", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID, _ := strconv.ParseInt(task.ID, 10, 64)
+	defer func() { _ = m.pg.DeleteTask(taskID) }()
+
+	if _, err := task.Store.AddNode(db.KindFact, map[string]any{
+		"outcome": "verified", "summary": "SMB signing is required", "detail": "SecurityMode=0x0003",
+		"evidence": "dialect=0x0302 security_mode=0x0003", "confidence": "observed", "source": "tool_output",
+	}, 0, "confirmed", "worker", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := task.Store.AddNode(db.KindFact, map[string]any{
+		"outcome": "incomplete", "summary": "SMB 3.1.1 negotiation ended in EOF",
+		"checkpoint": "try another permitted framing", "confidence": "observed", "source": "tool_output",
+	}, 0, "confirmed", "worker", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	defer stopTestServer(t, s, cancel)
+	token, err := signJWT(s.jwtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/report?task="+task.ID, nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("report status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	md := rec.Body.String()
+	for _, want := range []string{
+		"Recorded assessment facts: **2**",
+		"## Observed facts and test results",
+		"SMB signing is required",
+		"SecurityMode=0x0003",
+		"## Inconclusive checks and follow-up",
+		"SMB 3.1.1 negotiation ended in EOF",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("report missing %q in\n%s", want, md)
+		}
+	}
+}
+
 // Verifies paged finding accumulation past 1,000 records keeps the full total and
 // retains the oldest critical finding in the rendered Markdown report.
 func TestReportMarkdownWithPagedThousandPlusFindings(t *testing.T) {
